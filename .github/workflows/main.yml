@@ -1,0 +1,174 @@
+# ConcordRTS Windows x64 自动化构建
+#
+# 两条独立路径（同一 runner 镜像 windows-latest，自带 VS 2022 + Windows SDK）：
+#   1. msvc-reference —— 零额外安装，走仓库自带 tools/Build-Game.ps1 -Toolchain msvc
+#      （VS 生成器 + 项目内全部校验/部署逻辑），最稳，推荐作为默认门禁。
+#   2. clang-cl —— README 认可的默认工具链（clang-cl + lld-link + MSVC STL/SDK），
+#      需在 runner 上装 LLVM；MSVC/SDK 路径与 ABI 兼容版本在运行时动态发现。
+# 两条路径都产出 bin/concord_runtime.exe 并执行 --help 冒烟（退出码 0 = 产物可在
+# Windows x64 上运行），最后上传 artifact。产物验证不依赖游戏数据文件。
+
+name: windows-x64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 路径 A：MSVC 参考构建（默认门禁；不需要安装任何工具链组件）
+  # ---------------------------------------------------------------------------
+  msvc-reference:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 确保 CMake 在 PATH（镜像缺失时才装）
+        shell: powershell
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake -y --no-progress
+          }
+
+      - name: MSVC 参考构建 + 部署到 bin/
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Build-Game.ps1 内部：vswhere 发现 VS2022 -> VS 生成器配置 ->
+          # 构建 concord_runtime（含 x86 BinkFrameExtractor 助手子构建）->
+          # 校验 PE 架构/链接器/导入依赖 -> 部署 bin/（含 CRT 与 build-provenance.json）
+          & .\tools\Build-Game.ps1 -Toolchain msvc -Configuration Release `
+              -BuildDirectory build/msvc-ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 产物冒烟：concord_runtime.exe --help（退出码 0）
+        shell: powershell
+        run: |
+          if (-not (Test-Path .\bin\concord_runtime.exe)) { throw 'bin/concord_runtime.exe 不存在' }
+          & .\bin\concord_runtime.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help 退出码 $LASTEXITCODE，产物不可运行" }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-runtime-x64-msvc
+          path: |
+            bin/
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 路径 B：clang-cl 官方工具链构建（README 默认组合：LLVM 22.x + lld-link +
+  # MSVC STL/SDK 头库 + /MD 动态 CRT）
+  # ---------------------------------------------------------------------------
+  clang-cl:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 LLVM（astral-sh/setup-llvm；固定 22.1.3 与 README 验收组合一致）
+        uses: astral-sh/setup-llvm@v3
+        with:
+          llvm-version: '22.1.3'
+          # version-file: 可改为 llvm-version.txt 锁定版本
+
+      - name: 确保 CMake / Ninja 在 PATH（镜像缺失时才装）
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $missing = @('cmake','ninja') | Where-Object {
+              -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { choco install @missing -y --no-progress }
+
+      - name: 动态发现 MSVC / Windows SDK / ABI 兼容版本
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere 不存在：$vswhere" }
+          $vsHome = (& $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -property installationPath).Trim()
+          if (-not $vsHome) { throw '未找到带 VC 工具的 Visual Studio' }
+
+          $msvcRoot = Get-ChildItem -LiteralPath (Join-Path $vsHome 'VC\Tools\MSVC') -Directory |
+              Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $msvcRoot) { throw 'VC\Tools\MSVC 下无工具集目录' }
+          $msvcRoot = $msvcRoot.FullName
+
+          # 用 cl.exe 探测真实 _MSC_VER，作为 -fms-compatibility-version 的值
+          $probe = Join-Path $env:RUNNER_TEMP 'msvcver.cpp'
+          Set-Content -LiteralPath $probe -Value '#if defined(_MSC_VER)' -Encoding ASCII
+          Add-Content -LiteralPath $probe -Value '_MSC_VER' -Encoding ASCII
+          Add-Content -LiteralPath $probe -Value '#endif' -Encoding ASCII
+          $cl = Join-Path $msvcRoot 'bin\Hostx64\x64\cl.exe'
+          $raw = & $cl /EP $probe 2>$null
+          $compat = ($raw | Select-String -Pattern '^\s*19\d\d\d?\s*$') -replace '\D',''
+          if (-not $compat) { throw "无法从 cl 探测 _MSC_VER：$raw" }
+
+          $kitsRoot = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10).KitsRoot10
+          $sdkVersion = Get-ChildItem -LiteralPath (Join-Path $kitsRoot 'Include') -Directory |
+              Where-Object { $_.Name -like '10.0.*' } |
+              Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $sdkVersion) { throw 'Windows SDK Include 目录为空' }
+          $sdkVersion = $sdkVersion.Name
+
+          "MSVC_ROOT=$msvcRoot"   | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MSVC_COMPAT=$compat"   | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SDK_ROOT=$kitsRoot"    | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SDK_VERSION=$sdkVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "MSVC=$msvcRoot compat=$compat SDK=$sdkVersion $sdkVersion"
+
+      - name: clang-cl 构建 + 部署到 bin/
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Build-WindowsClang.ps1 内部：Configure-WindowsClang.ps1 用仓库自带
+          # cmake/toolchains/windows-clang-cl.cmake 配置（Ninja 单配置）->
+          # 构建 concord_runtime -> 校验编译命令/缓存/PE -> 部署 bin/
+          & .\tools\toolchain\Build-WindowsClang.ps1 `
+              -LLVMRoot (Split-Path -Parent (Get-Command clang-cl.exe).Source | Split-Path -Parent) `
+              -MSVCRoot $env:MSVC_ROOT `
+              -WindowsSDKRoot $env:SDK_ROOT `
+              -WindowsSDKVersion $env:SDK_VERSION `
+              -MSVCCompatibilityVersion $env:MSVC_COMPAT `
+              -BuildDirectory build/clang-cl-ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 产物冒烟：concord_runtime.exe --help（退出码 0）
+        shell: powershell
+        run: |
+          if (-not (Test-Path .\bin\concord_runtime.exe)) { throw 'bin/concord_runtime.exe 不存在' }
+          & .\bin\concord_runtime.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help 退出码 $LASTEXITCODE，产物不可运行" }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-runtime-x64-clang-cl
+          path: |
+            bin/
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 附加：便携核心测试套件（无图形/音频依赖，验证仿真代码在 Windows x64 可运行）
+  # ---------------------------------------------------------------------------
+  portable-core-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 配置便携核心构建
+        shell: powershell
+        run: |
+          cmake -S . -B build/core -G "Visual Studio 17 2022" -A x64 `
+              -DCONCORD_PORTABLE_CORE=ON
+      - name: 构建并运行核心测试
+        shell: powershell
+        run: |
+          cmake --build build/core --config Release --target concord_core_check --parallel 4
+          ctest --test-dir build/core -C Release --output-on-failure
