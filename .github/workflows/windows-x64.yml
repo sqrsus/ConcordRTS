@@ -280,3 +280,12 @@ jobs:
           project-generated build provenance; game assets are not part of this repository.
           "@
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConcordRTS-build-log
+          path: ${{ runner.temp }}/build-clang-cl-x64.log
+          if-no-files-found: warn
+          retention-days: 14
