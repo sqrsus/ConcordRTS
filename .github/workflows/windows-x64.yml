@@ -34,6 +34,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          try {
 
           function Assert-Leaf([string]$Path, [string]$Label) {
             if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -95,16 +96,17 @@ jobs:
               (Join-Path $sdkRoot "bin\$version\x64\mt.exe"),
               (Join-Path $sdkRoot "bin\$version\x64\fxc.exe")
             )
-            $ok = $true
+            $missing = @()
             foreach ($item in $required) {
               $isFile = $item.EndsWith('.exe')
               if (-not (Test-Path -LiteralPath $item -PathType $(if ($isFile) { 'Leaf' } else { 'Container' }))) {
-                $ok = $false; break
+                $missing += $item
               }
             }
-            if ($ok) { $sdkVersion = $version; break }
+            if ($missing.Count -eq 0) { $sdkVersion = $version; break }
+            Write-Host "SDK $version rejected; missing: $($missing -join ', ')"
           }
-          if (-not $sdkVersion) { throw 'No installed Windows SDK version has the headers, x64/x86 libraries, rc/mt and fxc.exe required by the product build.' }
+          if (-not $sdkVersion) { throw "No installed Windows SDK version has the headers, x64/x86 libraries, rc/mt and fxc.exe required by the product build. Last rejection: $($missing -join ', ')" }
 
           "cmake=$cmakeExe" >> $env:GITHUB_OUTPUT
           "ninja=$ninjaExe" >> $env:GITHUB_OUTPUT
@@ -118,6 +120,10 @@ jobs:
           Write-Host "LLVM       = $llvmRoot"
           Write-Host "MSVC       = $msvcRoot (compat $compatVersion)"
           Write-Host "Windows SDK= $sdkRoot $sdkVersion"
+          } catch {
+            Write-Host "::error::TOOL_DISCOVERY_FAILED: $($_.Exception.Message)"
+            throw
+          }
 
       - name: Build Release x64 product with the project entry point
         shell: powershell
