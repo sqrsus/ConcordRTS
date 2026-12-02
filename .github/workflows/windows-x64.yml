@@ -1,0 +1,258 @@
+name: Windows x64 build (clang-cl)
+
+# 项目日常构建入口是 clang-cl + Ninja（见 README.md「编译」）。
+# 原 main.yml 使用 -Toolchain msvc 参考入口，2026-11-29 唯一一次运行失败后已被删除；
+# 本工作流改用项目自身验收过的 clang-cl 路径，并在运行时发现工具链，不硬编码本机路径。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Release x64 / clang-cl + Ninja
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Discover MSVC / Windows SDK / LLVM components
+        id: tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Assert-Leaf([string]$Path, [string]$Label) {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+              throw "Missing ${Label}: $Path"
+            }
+          }
+
+          # 1) CMake / Ninja / LLVM（runner 镜像自带，按 PATH 发现）
+          $cmakeExe = (Get-Command cmake.exe -ErrorAction Stop).Source
+          $ninjaExe = (Get-Command ninja.exe -ErrorAction Stop).Source
+          $clangCl = (Get-Command clang-cl.exe -ErrorAction Stop).Source
+          $llvmRoot = Split-Path -Parent (Split-Path -Parent $clangCl)
+          foreach ($tool in @('clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe', "llvm-readobj.exe")) {
+            Assert-Leaf (Join-Path $llvmRoot "bin\$tool") "LLVM tool $tool"
+          }
+
+          # 2) MSVC x64/x86 头库：vswhere 找完整 VS 17+ C++ 安装，再取最新工具集
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          Assert-Leaf $vswhere 'vswhere.exe'
+          $instances = @(& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | ConvertFrom-Json)
+          $instance = $instances |
+            Where-Object { $_.isComplete -and [version]$_.installationVersion -ge [version]'17.0' } |
+            Sort-Object { [version]$_.installationVersion } -Descending |
+            Select-Object -First 1
+          if (-not $instance) { throw 'No complete Visual Studio 17+ with VC x86/x64 tools was found.' }
+          $vsHome = $instance.installationPath
+          $toolsRoot = Join-Path $vsHome 'VC\Tools\MSVC'
+          if (-not (Test-Path -LiteralPath $toolsRoot -PathType Container)) { throw "Missing VC Tools root: $toolsRoot" }
+          $msvcRoot = Get-ChildItem -LiteralPath $toolsRoot -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          $clExe = Join-Path $msvcRoot 'bin\Hostx64\x64\cl.exe'
+          Assert-Leaf $clExe 'MSVC x64 cl.exe'
+          # 项目要求显式 MSVC ABI 兼容版本；从实际 cl.exe 文件版本推导，避免硬编码。
+          $clVersion = (Get-Item -LiteralPath $clExe).VersionInfo.FileVersion
+          if ($clVersion -notmatch '^(\d+\.\d+\.\d+)') { throw "Cannot derive MSVC compatibility version from: $clVersion" }
+          $compatVersion = $Matches[1]
+
+          # 3) Windows SDK：选同时具备 ucrt/um/winrt/cppwinrt 头、x64+x86 库、
+          #    rc/mt 以及完整产品构建所需 fxc.exe 的最高版本。
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          if (-not (Test-Path -LiteralPath $sdkRoot -PathType Container)) { throw "Missing Windows SDK root: $sdkRoot" }
+          $sdkVersion = $null
+          $versions = Get-ChildItem -LiteralPath (Join-Path $sdkRoot 'Include') -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { $_.Name }
+          foreach ($version in $versions) {
+            $required = @(
+              (Join-Path $sdkRoot "Include\$version\ucrt"),
+              (Join-Path $sdkRoot "Include\$version\shared"),
+              (Join-Path $sdkRoot "Include\$version\um"),
+              (Join-Path $sdkRoot "Include\$version\winrt"),
+              (Join-Path $sdkRoot "Include\$version\cppwinrt"),
+              (Join-Path $sdkRoot "Lib\$version\ucrt\x64"),
+              (Join-Path $sdkRoot "Lib\$version\ucrt\x86"),
+              (Join-Path $sdkRoot "Lib\$version\um\x64"),
+              (Join-Path $sdkRoot "Lib\$version\um\x86"),
+              (Join-Path $sdkRoot "bin\$version\x64\rc.exe"),
+              (Join-Path $sdkRoot "bin\$version\x64\mt.exe"),
+              (Join-Path $sdkRoot "bin\$version\x64\fxc.exe")
+            )
+            $ok = $true
+            foreach ($item in $required) {
+              $isFile = $item.EndsWith('.exe')
+              if (-not (Test-Path -LiteralPath $item -PathType $(if ($isFile) { 'Leaf' } else { 'Container' }))) {
+                $ok = $false; break
+              }
+            }
+            if ($ok) { $sdkVersion = $version; break }
+          }
+          if (-not $sdkVersion) { throw 'No installed Windows SDK version has the headers, x64/x86 libraries, rc/mt and fxc.exe required by the product build.' }
+
+          "cmake=$cmakeExe" >> $env:GITHUB_OUTPUT
+          "ninja=$ninjaExe" >> $env:GITHUB_OUTPUT
+          "llvmRoot=$llvmRoot" >> $env:GITHUB_OUTPUT
+          "msvcRoot=$msvcRoot" >> $env:GITHUB_OUTPUT
+          "sdkRoot=$sdkRoot" >> $env:GITHUB_OUTPUT
+          "sdkVersion=$sdkVersion" >> $env:GITHUB_OUTPUT
+          "compatVersion=$compatVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "cmake      = $cmakeExe"
+          Write-Host "ninja      = $ninjaExe"
+          Write-Host "LLVM       = $llvmRoot"
+          Write-Host "MSVC       = $msvcRoot (compat $compatVersion)"
+          Write-Host "Windows SDK= $sdkRoot $sdkVersion"
+
+      - name: Build Release x64 product with the project entry point
+        shell: powershell
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+            -NoLogo -NoProfile -ExecutionPolicy Bypass `
+            -File .\tools\Build-Game.ps1 `
+            -BuildDirectory build/clang-cl-x64-release `
+            -CMakeExecutable "${{ steps.tools.outputs.cmake }}" `
+            -NinjaExecutable "${{ steps.tools.outputs.ninja }}" `
+            -LLVMRoot "${{ steps.tools.outputs.llvmRoot }}" `
+            -MSVCRoot "${{ steps.tools.outputs.msvcRoot }}" `
+            -WindowsSDKRoot "${{ steps.tools.outputs.sdkRoot }}" `
+            -WindowsSDKVersion "${{ steps.tools.outputs.sdkVersion }}" `
+            -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "clang-cl Windows x64 build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify PE32+ AMD64 artifacts and import resolution
+        id: verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+
+          function Get-PeInfo([string]$Path) {
+            $stream = [IO.File]::OpenRead($Path)
+            $reader = New-Object IO.BinaryReader($stream)
+            try {
+              if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Not a PE file: $Path" }
+              $stream.Position = 0x3c
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset
+              if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE signature: $Path" }
+              $machine = $reader.ReadUInt16()
+              $stream.Position = $peOffset + 24
+              $magic = $reader.ReadUInt16()
+              return [pscustomobject]@{ Machine = $machine; Magic = $magic }
+            } finally { $reader.Dispose(); $stream.Dispose() }
+          }
+
+          $manifestPath = Join-Path $root 'bin\build-provenance.json'
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw "Missing provenance manifest: $manifestPath"
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+          $runtime = $manifest.files | Where-Object { $_.name -eq 'concord_runtime.exe' } | Select-Object -First 1
+          if (-not $runtime) { throw 'concord_runtime.exe is absent from the deployed manifest.' }
+          $pe = Get-PeInfo (Join-Path $root 'bin\concord_runtime.exe')
+          # 0x8664 = IMAGE_FILE_MACHINE_AMD64; 0x20b = PE32+ optional header.
+          if ($pe.Machine -ne 0x8664 -or $pe.Magic -ne 0x20b) {
+            throw "Runtime is not PE32+ AMD64: machine=0x$($pe.Machine.ToString('X4')) magic=0x$($pe.Magic.ToString('X4'))"
+          }
+          Write-Host "concord_runtime.exe: PE32+ AMD64 (machine=0x8664, magic=0x20B), sha256=$($runtime.sha256)"
+
+          $helper = $manifest.files | Where-Object { $_.name -eq 'BinkFrameExtractor.exe' } | Select-Object -First 1
+          if (-not $helper -or [int]$helper.machine -ne 0x14c) {
+            throw 'The required x86 BinkFrameExtractor.exe is missing or not IMAGE_FILE_MACHINE_I386.'
+          }
+          Write-Host "BinkFrameExtractor.exe: PE32 i386 (machine=0x014C), sha256=$($helper.sha256)"
+
+          foreach ($file in $manifest.files) {
+            if ($file.name -eq 'BinkFrameExtractor.exe') { continue }
+            if ([int]$file.machine -ne 0x8664) { throw "Unexpected non-x64 staged file: $($file.name)" }
+            if (-not (Test-Path -LiteralPath (Join-Path $root "bin\$($file.name)") -PathType Leaf)) {
+              throw "Staged dependency missing: $($file.name)"
+            }
+          }
+
+          $resolved = @($manifest.imports | Where-Object { $_.architecture -eq 'x64' })
+          if ($resolved.Count -eq 0) { throw 'No resolved x64 import edges recorded in provenance.' }
+          foreach ($edge in $resolved) {
+            if (-not $edge.kind -or -not $edge.resolved) { throw "Unresolved x64 import: $($edge.import)" }
+            if ($edge.kind -eq 'Microsoft-redistributable' -and -not $edge.distributed) {
+              throw "CRT import was not staged: $($edge.import)"
+            }
+          }
+          Write-Host "Resolved $($resolved.Count) x64 import edges; CRT DLLs are staged next to the executable."
+
+          "runtimeSha256=$($runtime.sha256)" >> $env:GITHUB_OUTPUT
+          "RUNTIME_SHA256=$($runtime.sha256)" >> $env:GITHUB_ENV
+
+      - name: Smoke test the x64 executable (--help)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path (Get-Location).Path 'bin\concord_runtime.exe'
+          # --help returns 0 before any game asset or window is opened.
+          $process = Start-Process -FilePath $exe -ArgumentList '--help' -PassThru
+          if (-not $process.WaitForExit(60000)) {
+            $process.Kill()
+            throw 'concord_runtime.exe --help did not exit within 60 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "concord_runtime.exe --help failed with exit code $($process.ExitCode)"
+          }
+          Write-Host 'concord_runtime.exe --help exited with code 0 on Windows x64.'
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConcordRTS-windows-x64
+          path: bin/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConcordRTS-windows-x64-evidence
+          path: |
+            build/clang-cl-x64-release/deployment-stage/**/build-provenance.json
+            build/clang-cl-x64-release/deployment-stage/**/deployment.json
+            build/clang-cl-x64-release/deployment-stage/**/compile_commands.json
+            build/clang-cl-x64-release/deployment-stage/**/compiler-contract-Release.txt
+            build/clang-cl-x64-release/deployment-stage/**/helper-compile_commands.json
+            build/clang-cl-x64-release/deployment-stage/**/helper-compiler-contract-Release.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Write job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = @"
+          ## Windows x64 build
+
+          - Toolchain: clang-cl + Ninja, Release, x64 (project daily entry point)
+          - Runner: windows-2022
+          - Runtime SHA-256: $env:RUNTIME_SHA256
+          - Artifacts: `ConcordRTS-windows-x64`, `ConcordRTS-windows-x64-evidence`
+
+          Architecture and import closure are verified from the PE headers and the
+          project-generated build provenance; game assets are not part of this repository.
+          "@
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
