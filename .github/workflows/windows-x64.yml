@@ -141,20 +141,26 @@ jobs:
         shell: powershell
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'build-clang-cl-x64.log'
-          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-            -NoLogo -NoProfile -ExecutionPolicy Bypass `
-            -File .\tools\Build-Game.ps1 `
-            -BuildDirectory build/clang-cl-x64-release `
-            -CMakeExecutable "${{ steps.tools.outputs.cmake }}" `
-            -NinjaExecutable "${{ steps.tools.outputs.ninja }}" `
-            -LLVMRoot "${{ steps.tools.outputs.llvmRoot }}" `
-            -MSVCRoot "${{ steps.tools.outputs.msvcRoot }}" `
-            -WindowsSDKRoot "${{ steps.tools.outputs.sdkRoot }}" `
-            -WindowsSDKVersion "${{ steps.tools.outputs.sdkVersion }}" `
-            -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}" 2>&1 | Tee-Object -FilePath $log
-          $code = $LASTEXITCODE
+          Start-Transcript -Path $log -Force -IncludeInvocationHeader | Out-Null
+          try {
+            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+              -NoLogo -NoProfile -ExecutionPolicy Bypass `
+              -File .\tools\Build-Game.ps1 `
+              -BuildDirectory build/clang-cl-x64-release `
+              -CMakeExecutable "${{ steps.tools.outputs.cmake }}" `
+              -NinjaExecutable "${{ steps.tools.outputs.ninja }}" `
+              -LLVMRoot "${{ steps.tools.outputs.llvmRoot }}" `
+              -MSVCRoot "${{ steps.tools.outputs.msvcRoot }}" `
+              -WindowsSDKRoot "${{ steps.tools.outputs.sdkRoot }}" `
+              -WindowsSDKVersion "${{ steps.tools.outputs.sdkVersion }}" `
+              -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}"
+            $code = $LASTEXITCODE
+          } finally {
+            Stop-Transcript | Out-Null
+          }
+          Get-Content -LiteralPath $log | Write-Host
           if ($code -ne 0) {
-            $tail = Get-Content -LiteralPath $log -Tail 40
+            $tail = Get-Content -LiteralPath $log -Tail 80
             foreach ($line in $tail) {
               Write-Host ("::error::" + ($line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
             }
