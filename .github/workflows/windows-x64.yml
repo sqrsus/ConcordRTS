@@ -140,29 +140,64 @@ jobs:
       - name: Build Release x64 product with the project entry point
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'build-clang-cl-x64.log'
+          $wrapper = Join-Path $env:RUNNER_TEMP 'ConcordRTS-build-wrapper.ps1'
+          @'
+          param(
+            [string]$BuildDirectory,
+            [string]$CMakeExecutable,
+            [string]$NinjaExecutable,
+            [string]$LLVMRoot,
+            [string]$MSVCRoot,
+            [string]$WindowsSDKRoot,
+            [string]$WindowsSDKVersion,
+            [string]$MSVCCompatibilityVersion
+          )
           $log = Join-Path $env:RUNNER_TEMP 'build-clang-cl-x64.log'
           Start-Transcript -Path $log -Force -IncludeInvocationHeader | Out-Null
           try {
-            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-              -NoLogo -NoProfile -ExecutionPolicy Bypass `
-              -File .\tools\Build-Game.ps1 `
-              -BuildDirectory build/clang-cl-x64-release `
-              -CMakeExecutable "${{ steps.tools.outputs.cmake }}" `
-              -NinjaExecutable "${{ steps.tools.outputs.ninja }}" `
-              -LLVMRoot "${{ steps.tools.outputs.llvmRoot }}" `
-              -MSVCRoot "${{ steps.tools.outputs.msvcRoot }}" `
-              -WindowsSDKRoot "${{ steps.tools.outputs.sdkRoot }}" `
-              -WindowsSDKVersion "${{ steps.tools.outputs.sdkVersion }}" `
-              -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}"
+            & .\tools\Build-Game.ps1 `
+              -BuildDirectory $BuildDirectory `
+              -CMakeExecutable $CMakeExecutable `
+              -NinjaExecutable $NinjaExecutable `
+              -LLVMRoot $LLVMRoot `
+              -MSVCRoot $MSVCRoot `
+              -WindowsSDKRoot $WindowsSDKRoot `
+              -WindowsSDKVersion $WindowsSDKVersion `
+              -MSVCCompatibilityVersion $MSVCCompatibilityVersion
             $code = $LASTEXITCODE
+            if ($null -eq $code) { $code = 0 }
+          } catch {
+            Write-Host ("BUILD_EXCEPTION: " + $_.Exception.Message)
+            $code = 1
           } finally {
             Stop-Transcript | Out-Null
           }
-          Get-Content -LiteralPath $log | Write-Host
+          exit $code
+          '@ | Set-Content -LiteralPath $wrapper -Encoding UTF8
+
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+            -NoLogo -NoProfile -ExecutionPolicy Bypass `
+            -File $wrapper `
+            -BuildDirectory 'build/clang-cl-x64-release' `
+            -CMakeExecutable '${{ steps.tools.outputs.cmake }}' `
+            -NinjaExecutable '${{ steps.tools.outputs.ninja }}' `
+            -LLVMRoot '${{ steps.tools.outputs.llvmRoot }}' `
+            -MSVCRoot '${{ steps.tools.outputs.msvcRoot }}' `
+            -WindowsSDKRoot '${{ steps.tools.outputs.sdkRoot }}' `
+            -WindowsSDKVersion '${{ steps.tools.outputs.sdkVersion }}' `
+            -MSVCCompatibilityVersion '${{ steps.tools.outputs.compatVersion }}'
+          $code = $LASTEXITCODE
+          if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log | Write-Host
+          }
           if ($code -ne 0) {
-            $tail = Get-Content -LiteralPath $log -Tail 80
-            foreach ($line in $tail) {
-              Write-Host ("::error::" + ($line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+            if (Test-Path -LiteralPath $log) {
+              $tail = Get-Content -LiteralPath $log -Tail 120
+              foreach ($line in $tail) {
+                Write-Host ("::error::" + ($line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+              }
             }
             throw "clang-cl Windows x64 build failed with exit code $code"
           }
