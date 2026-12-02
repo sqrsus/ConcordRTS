@@ -199,6 +199,26 @@ jobs:
                 Write-Host ("::error::" + ($line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
               }
             }
+            $root = (Get-Location).Path
+            $cacheFile = Join-Path $root 'build/clang-cl-x64-release/CMakeCache.txt'
+            if (Test-Path -LiteralPath $cacheFile) {
+              $hits = Select-String -LiteralPath $cacheFile -Pattern 'CONCORD_MSVC_COMPATIBILITY_VERSION|CONCORD_CONFIGURED_TOOLCHAIN_IDENTITY|CMAKE_CXX_FLAGS:'
+              foreach ($hit in $hits) {
+                Write-Host ("::error::CACHE " + ($hit.Line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+              }
+            }
+            $commandsFile = Join-Path $root 'build/clang-cl-x64-release/compile_commands.json'
+            if (Test-Path -LiteralPath $commandsFile) {
+              try {
+                $entries = Get-Content -LiteralPath $commandsFile -Raw | ConvertFrom-Json
+                $sample = @($entries | Where-Object { $_.command -match 'concord_runtime\.dir' } | Select-Object -First 1)
+                if ($sample.Count) {
+                  Write-Host ("::error::COMMAND " + ($sample[0].command -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+                }
+              } catch {
+                Write-Host ("::error::COMMAND_PARSE_FAILED " + ($_.Exception.Message -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+              }
+            }
             throw "clang-cl Windows x64 build failed with exit code $code"
           }
 
@@ -327,6 +347,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ConcordRTS-build-log
-          path: ${{ runner.temp }}/build-clang-cl-x64.log
+          path: |
+            ${{ runner.temp }}/build-clang-cl-x64.log
+            build/clang-cl-x64-release/CMakeCache.txt
+            build/clang-cl-x64-release/compile_commands.json
+            build/clang-cl-x64-release/compiler-contract-Release.txt
+            build/clang-cl-x64-release/deployment-stage/**/failure.json
+            build/clang-cl-x64-release/deployment-stage/**/*.stderr.log
           if-no-files-found: warn
           retention-days: 14
