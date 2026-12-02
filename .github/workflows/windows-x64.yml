@@ -69,10 +69,20 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
           $clExe = Join-Path $msvcRoot 'bin\Hostx64\x64\cl.exe'
           Assert-Leaf $clExe 'MSVC x64 cl.exe'
-          # 项目要求显式 MSVC ABI 兼容版本；从实际 cl.exe 文件版本推导，避免硬编码。
-          $clVersion = (Get-Item -LiteralPath $clExe).VersionInfo.FileVersion
-          if ($clVersion -notmatch '^(\d+\.\d+\.\d+)') { throw "Cannot derive MSVC compatibility version from: $clVersion" }
-          $compatVersion = $Matches[1]
+          # 项目要求显式 MSVC ABI 兼容版本（README 示例 19.51.36257）。
+          # 用 cl 预处理 _MSC_FULL_VER，避免把工具集目录版本 14.x 误当作编译器版本 19.x。
+          $probe = Join-Path $env:RUNNER_TEMP 'msvcver.cpp'
+          Set-Content -LiteralPath $probe -Value '#if defined(_MSC_FULL_VER)' -Encoding ASCII
+          Add-Content -LiteralPath $probe -Value '_MSC_FULL_VER' -Encoding ASCII
+          Add-Content -LiteralPath $probe -Value '#endif' -Encoding ASCII
+          $raw = & $clExe /EP $probe 2>$null
+          $line = $raw | Where-Object { $_ -match '^\s*(\d{9})\s*$' } | Select-Object -First 1
+          if (-not $line) { throw "Cannot derive _MSC_FULL_VER from cl.exe: $($raw -join ' ')" }
+          if ($line -match '^\s*(\d{2})(\d{2})(\d{5})\s*$') {
+            $compatVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          } else {
+            throw "Unexpected _MSC_FULL_VER format: $line"
+          }
 
           # 3) Windows SDK：选同时具备 ucrt/um/winrt/cppwinrt 头、x64+x86 库、
           #    rc/mt 以及完整产品构建所需 fxc.exe 的最高版本。
@@ -130,6 +140,7 @@ jobs:
       - name: Build Release x64 product with the project entry point
         shell: powershell
         run: |
+          $log = Join-Path $env:RUNNER_TEMP 'build-clang-cl-x64.log'
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
             -NoLogo -NoProfile -ExecutionPolicy Bypass `
             -File .\tools\Build-Game.ps1 `
@@ -140,9 +151,14 @@ jobs:
             -MSVCRoot "${{ steps.tools.outputs.msvcRoot }}" `
             -WindowsSDKRoot "${{ steps.tools.outputs.sdkRoot }}" `
             -WindowsSDKVersion "${{ steps.tools.outputs.sdkVersion }}" `
-            -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}"
-          if ($LASTEXITCODE -ne 0) {
-            throw "clang-cl Windows x64 build failed with exit code $LASTEXITCODE"
+            -MSVCCompatibilityVersion "${{ steps.tools.outputs.compatVersion }}" 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = Get-Content -LiteralPath $log -Tail 40
+            foreach ($line in $tail) {
+              Write-Host ("::error::" + ($line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'))
+            }
+            throw "clang-cl Windows x64 build failed with exit code $code"
           }
 
       - name: Verify PE32+ AMD64 artifacts and import resolution
