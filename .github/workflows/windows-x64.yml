@@ -50,6 +50,23 @@ jobs:
           foreach ($tool in @('clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe', "llvm-readobj.exe")) {
             Assert-Leaf (Join-Path $llvmRoot "bin\$tool") "LLVM tool $tool"
           }
+          # CMake writes 8.3 short paths (C:\PROGRA~1\...) into compile_commands.json
+          # for tools under directories containing spaces. The project compares the
+          # command prefix with the full configured path, so expose LLVM through a
+          # short, space-free alias for this job without touching the source tree.
+          $llvmAlias = Join-Path $env:SystemDrive 'ConcordLLVM'
+          if (Test-Path -LiteralPath $llvmAlias) {
+            $aliasTarget = (Get-Item -LiteralPath $llvmAlias).Target
+            if ($aliasTarget -and $aliasTarget -ine $llvmRoot) {
+              throw "LLVM alias $llvmAlias points to $aliasTarget, expected $llvmRoot"
+            }
+          } else {
+            New-Item -ItemType Junction -Path $llvmAlias -Target $llvmRoot | Out-Null
+          }
+          foreach ($tool in @('clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe', "llvm-readobj.exe")) {
+            Assert-Leaf (Join-Path $llvmAlias "bin\$tool") "aliased LLVM tool $tool"
+          }
+          $llvmRoot = $llvmAlias
 
           # 2) MSVC x64/x86 头库：vswhere 找完整 VS 17+ C++ 安装，再取最新工具集
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
