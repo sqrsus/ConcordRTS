@@ -64,6 +64,7 @@ jobs:
           $toolsRoot = Join-Path $vsHome 'VC\Tools\MSVC'
           if (-not (Test-Path -LiteralPath $toolsRoot -PathType Container)) { throw "Missing VC Tools root: $toolsRoot" }
           $msvcRoot = Get-ChildItem -LiteralPath $toolsRoot -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+' } |
             Sort-Object { [version]$_.Name } -Descending |
             Select-Object -First 1 -ExpandProperty FullName
           $clExe = Join-Path $msvcRoot 'bin\Hostx64\x64\cl.exe'
@@ -79,6 +80,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $sdkRoot -PathType Container)) { throw "Missing Windows SDK root: $sdkRoot" }
           $sdkVersion = $null
           $versions = Get-ChildItem -LiteralPath (Join-Path $sdkRoot 'Include') -Directory |
+            Where-Object { $_.Name -like '10.0.*' } |
             Sort-Object { [version]$_.Name } -Descending |
             ForEach-Object { $_.Name }
           foreach ($version in $versions) {
